@@ -15,12 +15,17 @@ need() { command -v "$1" >/dev/null 2>&1 || die "'$1' not found on PATH"; }
 
 usage() {
   cat <<EOF
-claude-tabs: reopen your Claude Code sessions after a reboot, one kitty tab each.
+claude-tabs: reopen your Claude Code sessions after a reboot, one terminal tab each.
 
   claude-tabs install    Start a launchd job that saves your running sessions
                          every 5 minutes (CLAUDE_TABS_INTERVAL=<seconds> to change).
-  claude-tabs restore    Open a new kitty window with a tab per saved session
-                         (claude --resume <id>, in the folder it started in).
+  claude-tabs restore [--terminal <name>]
+                         Reopen every saved session (claude --resume <id>, in the
+                         folder it started in), one tab each.
+                         <name>: kitty, iterm, wezterm, terminal, tmux, print.
+                         Default: the terminal you run it from (inside tmux:
+                         tmux); unknown terminal: tmux if installed, else print.
+                         CLAUDE_TABS_TERMINAL=<name> sets a permanent default.
   claude-tabs show       List saved sessions: name, session id, folder.
   claude-tabs snapshot   Save the running sessions now. An empty result never
                          overwrites the last save.
@@ -29,7 +34,7 @@ claude-tabs: reopen your Claude Code sessions after a reboot, one kitty tab each
 Saved list:  $SNAPSHOT
 Launchd job: $PLIST
 
-Needs macOS, kitty, jq and Claude Code. Reads Claude Code's internal session
+Needs macOS, jq, Claude Code, and one of the terminals above. Reads Claude Code's internal session
 registry ($CLAUDE_DIR/sessions/*.json), which is undocumented and may change in
 a Claude Code update; snapshot fails loudly rather than saving a bad list.
 EOF
@@ -62,13 +67,135 @@ snapshot() {
   mv "$SNAPSHOT.tmp" "$SNAPSHOT"
 }
 
-restore() {
-  need jq; need kitty
+SH="${SHELL:-/bin/zsh}"
+TMUX_SESSION="claude-tabs"
+
+# Parallel arrays filled by load_sessions: tab names, session ids, folders.
+typeset -a NAMES IDS CWDS
+
+load_sessions() {
+  need jq
   [[ -s "$SNAPSHOT" ]] || die "nothing saved yet at $SNAPSHOT"
-  jq -r '.[] | "new_tab \(.name // "claude")\ncd \(.cwd)\nlaunch zsh -ic \("claude --resume \(.sessionId); exec zsh" | @sh)\n"' \
-    "$SNAPSHOT" > "$SESSION_FILE"
-  print -- "claude-tabs: reopening $(jq length "$SNAPSHOT") session(s)"
+  local name id cwd
+  while IFS=$'\t' read -r name id cwd; do
+    NAMES+=("$name"); IDS+=("$id"); CWDS+=("$cwd")
+  done < <(jq -r '.[] | [(.name // "claude"), .sessionId, .cwd] | @tsv' "$SNAPSHOT")
+}
+
+# The command each tab runs: resume, then stay in a shell in that folder.
+tab_command() { print -r -- "$SH -ic ${(qq)${:-claude --resume $1; exec $SH}}"; }
+
+detect_terminal() {
+  [[ -n "${TMUX:-}" ]] && { print tmux; return; }
+  [[ -n "${KITTY_WINDOW_ID:-}" ]] && { print kitty; return; }
+  case "${TERM_PROGRAM:-}" in
+    iTerm.app)      print iterm ;;
+    WezTerm)        print wezterm ;;
+    Apple_Terminal) print terminal ;;
+    *) command -v tmux >/dev/null && print tmux || print print ;;
+  esac
+}
+
+restore_kitty() {
+  need kitty
+  local i
+  : > "$SESSION_FILE"
+  for i in {1..${#IDS}}; do
+    print -r -- "new_tab ${NAMES[i]}
+cd ${CWDS[i]}
+launch $(tab_command "${IDS[i]}")
+" >> "$SESSION_FILE"
+  done
   kitty --detach --session "$SESSION_FILE"
+}
+
+restore_iterm() {
+  local args=() i
+  for i in {1..${#IDS}}; do args+=("${NAMES[i]}" "cd ${(q)CWDS[i]} && $(tab_command "${IDS[i]}")"); done
+  osascript - "${args[@]}" >/dev/null <<'EOF'
+on run argv
+  tell application "iTerm2"
+    activate
+    set w to (create window with default profile)
+    repeat with i from 1 to (count argv) by 2
+      if i > 1 then tell w to create tab with default profile
+      tell current session of w
+        set name to item i of argv
+        write text (item (i + 1) of argv)
+      end tell
+    end repeat
+  end tell
+end run
+EOF
+}
+
+restore_terminal() {
+  # Terminal.app has no scriptable "new tab"; each session gets its own window.
+  local args=() i
+  for i in {1..${#IDS}}; do args+=("${NAMES[i]}" "cd ${(q)CWDS[i]} && $(tab_command "${IDS[i]}")"); done
+  osascript - "${args[@]}" >/dev/null <<'EOF'
+on run argv
+  tell application "Terminal"
+    activate
+    repeat with i from 1 to (count argv) by 2
+      set t to do script (item (i + 1) of argv)
+      set custom title of t to item i of argv
+    end repeat
+  end tell
+end run
+EOF
+}
+
+restore_wezterm() {
+  need wezterm
+  local i pane win=""
+  for i in {1..${#IDS}}; do
+    if [[ -z "$win" ]]; then
+      pane=$(wezterm cli spawn --new-window --cwd "${CWDS[i]}" -- "$SH" -ic "claude --resume ${IDS[i]}; exec $SH")
+      win=$(wezterm cli list --format json | jq -r --argjson p "$pane" '.[] | select(.pane_id == $p) | .window_id')
+    else
+      pane=$(wezterm cli spawn --window-id "$win" --cwd "${CWDS[i]}" -- "$SH" -ic "claude --resume ${IDS[i]}; exec $SH")
+    fi
+    wezterm cli set-tab-title --pane-id "$pane" "${NAMES[i]}"
+  done
+}
+
+restore_tmux() {
+  need tmux
+  local s="$TMUX_SESSION" n=1 i
+  while tmux has-session -t "=$s" 2>/dev/null; do s="$TMUX_SESSION-$((++n))"; done
+  tmux new-session -d -s "$s" -n "${NAMES[1]}" -c "${CWDS[1]}" "$(tab_command "${IDS[1]}")"
+  for (( i = 2; i <= ${#IDS}; i++ )); do
+    tmux new-window -t "=$s:" -n "${NAMES[i]}" -c "${CWDS[i]}" "$(tab_command "${IDS[i]}")"
+  done
+  tmux select-window -t "=$s:^"
+  if [[ -n "${TMUX:-}" ]]; then
+    tmux switch-client -t "=$s"
+  elif [[ -t 0 && -t 1 ]]; then
+    tmux attach-session -t "=$s"
+  else
+    print -- "claude-tabs: tmux session '$s' ready; attach with: tmux attach -t $s"
+  fi
+}
+
+restore_print() {
+  local i
+  print -- "# No supported terminal found. Paste each line into its own tab:"
+  for i in {1..${#IDS}}; do print -r -- "cd ${(q)CWDS[i]} && claude --resume ${IDS[i]}   # ${NAMES[i]}"; done
+}
+
+restore() {
+  local term="${CLAUDE_TABS_TERMINAL:-}"
+  if [[ "${1:-}" == --terminal ]]; then term="${2:-}"; [[ -n "$term" ]] || die "--terminal needs a name"
+  elif [[ -n "${1:-}" ]]; then die "unknown option '$1' (try: claude-tabs help)"; fi
+  [[ -n "$term" ]] || term=$(detect_terminal)
+  load_sessions
+  case "$term" in
+    kitty|iterm|wezterm|terminal|tmux|print) ;;
+    *) die "unknown terminal '$term' (kitty, iterm, wezterm, terminal, tmux, print)" ;;
+  esac
+  [[ "$term" == print ]] || print -u2 -- "claude-tabs: reopening ${#IDS} session(s) in $term"
+  "restore_$term"
 }
 
 show() {
@@ -114,7 +241,7 @@ uninstall_job() {
 
 case "${1:-}" in
   snapshot)  snapshot ;;
-  restore)   restore ;;
+  restore)   shift; restore "$@" ;;
   show)      show ;;
   install)   install_job ;;
   uninstall) uninstall_job ;;
