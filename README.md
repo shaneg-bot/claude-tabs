@@ -15,7 +15,7 @@ A launchd job saves the list of running Claude Code sessions every few minutes. 
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/OWNER/claude-tabs/main/claude-tabs -o ~/.local/bin/claude-tabs
+curl -fsSL https://raw.githubusercontent.com/shaneg-bot/claude-tabs/main/claude-tabs -o ~/.local/bin/claude-tabs
 chmod +x ~/.local/bin/claude-tabs
 claude-tabs install
 ```
