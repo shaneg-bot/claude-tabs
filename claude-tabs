@@ -1,0 +1,123 @@
+#!/bin/zsh
+# claude-tabs: reopen your Claude Code sessions after a reboot, one kitty tab each.
+set -euo pipefail
+
+CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+STATE_DIR="$CLAUDE_DIR/tabs-snapshot"
+SNAPSHOT="$STATE_DIR/sessions.json"
+SESSION_FILE="$STATE_DIR/restore.kitty-session"
+LABEL="claude-tabs.snapshot"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+SELF="${0:A}"
+
+die() { print -u2 -- "claude-tabs: $*"; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "'$1' not found on PATH"; }
+
+usage() {
+  cat <<EOF
+claude-tabs: reopen your Claude Code sessions after a reboot, one kitty tab each.
+
+  claude-tabs install    Start a launchd job that saves your running sessions
+                         every 5 minutes (CLAUDE_TABS_INTERVAL=<seconds> to change).
+  claude-tabs restore    Open a new kitty window with a tab per saved session
+                         (claude --resume <id>, in the folder it started in).
+  claude-tabs show       List saved sessions: name, session id, folder.
+  claude-tabs snapshot   Save the running sessions now. An empty result never
+                         overwrites the last save.
+  claude-tabs uninstall  Stop and remove the launchd job. Keeps the saved list.
+
+Saved list:  $SNAPSHOT
+Launchd job: $PLIST
+
+Needs macOS, kitty, jq and Claude Code. Reads Claude Code's internal session
+registry ($CLAUDE_DIR/sessions/*.json), which is undocumented and may change in
+a Claude Code update; snapshot fails loudly rather than saving a bad list.
+EOF
+}
+
+# One session file → compact JSON row, or nothing when it is not a live interactive session.
+read_session() {
+  local f=$1 pid
+  pid=$(jq -r '.pid // empty' "$f" 2>/dev/null) || return 2
+  [[ -n "$pid" ]] || return 2
+  kill -0 "$pid" 2>/dev/null || return 0
+  ps -p "$pid" -o args= | grep -q claude || return 0
+  jq -c 'select((.kind // "interactive") == "interactive")
+         | if (.sessionId | type) == "string" and (.cwd | type) == "string"
+           then {sessionId, cwd, name, startedAt} else error("schema") end' "$f" 2>/dev/null || return 2
+}
+
+snapshot() {
+  need jq
+  local dir="$CLAUDE_DIR/sessions"
+  [[ -d "$dir" ]] || die "no session registry at $dir (Claude Code version without it?)"
+  mkdir -p "$STATE_DIR"
+  local rows=() f row
+  for f in "$dir"/*.json(N); do
+    row=$(read_session "$f") || die "cannot read $f: Claude Code's session format may have changed; keeping the last save"
+    [[ -n "$row" ]] && rows+=("$row")
+  done
+  (( ${#rows} )) || return 0
+  printf '%s\n' "${rows[@]}" | jq -s 'unique_by(.sessionId) | sort_by(.startedAt)' > "$SNAPSHOT.tmp"
+  mv "$SNAPSHOT.tmp" "$SNAPSHOT"
+}
+
+restore() {
+  need jq; need kitty
+  [[ -s "$SNAPSHOT" ]] || die "nothing saved yet at $SNAPSHOT"
+  jq -r '.[] | "new_tab \(.name // "claude")\ncd \(.cwd)\nlaunch zsh -ic \("claude --resume \(.sessionId); exec zsh" | @sh)\n"' \
+    "$SNAPSHOT" > "$SESSION_FILE"
+  print -- "claude-tabs: reopening $(jq length "$SNAPSHOT") session(s)"
+  kitty --detach --session "$SESSION_FILE"
+}
+
+show() {
+  [[ -s "$SNAPSHOT" ]] || die "nothing saved yet at $SNAPSHOT"
+  jq -r '.[] | "\(.name // "-")\t\(.sessionId)\t\(.cwd)"' "$SNAPSHOT"
+}
+
+install_job() {
+  [[ "$OSTYPE" == darwin* ]] || die "install uses launchd, so macOS only"
+  need jq
+  local interval="${CLAUDE_TABS_INTERVAL:-300}"
+  [[ "$interval" == <-> ]] || die "CLAUDE_TABS_INTERVAL must be a number of seconds"
+  mkdir -p "$STATE_DIR" "${PLIST:h}"
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+  cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>$SELF</string><string>snapshot</string></array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>$PATH</string>
+    <key>CLAUDE_CONFIG_DIR</key><string>$CLAUDE_DIR</string>
+  </dict>
+  <key>StartInterval</key><integer>$interval</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardErrorPath</key><string>$STATE_DIR/launchd.err</string>
+</dict>
+</plist>
+EOF
+  launchctl bootstrap "gui/$(id -u)" "$PLIST"
+  print -- "claude-tabs: saving sessions every ${interval}s (errors go to $STATE_DIR/launchd.err)"
+}
+
+uninstall_job() {
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+  rm -f "$PLIST"
+  print -- "claude-tabs: job removed; saved list kept at $SNAPSHOT"
+}
+
+case "${1:-}" in
+  snapshot)  snapshot ;;
+  restore)   restore ;;
+  show)      show ;;
+  install)   install_job ;;
+  uninstall) uninstall_job ;;
+  help|-h|--help|"") usage ;;
+  *) die "unknown command '$1' (try: claude-tabs help)" ;;
+esac
